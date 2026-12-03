@@ -1,1772 +1,664 @@
 # AXI4-Lite to APB4 Bridge with SystemVerilog Verification
 
-A hands-on **RTL design and verification project** implementing an **AXI4-Lite to APB4 bridge** using **SystemVerilog**.
+A SystemVerilog RTL project that implements a compact **AXI4-Lite to APB4 protocol bridge** and verifies its behaviour using a directed, self-checking testbench.
 
-The project focuses on understanding and implementing the protocol conversion between:
+The bridge accepts AXI4-Lite read and write requests, stores the request information, converts each request into an APB transfer, waits for APB completion, and returns the corresponding AXI response.
 
-```text
-AXI4-Lite
-    |
-    |  Protocol Conversion
-    v
-APB4
-```
+> **Transaction flow:** Capture the AXI request → perform the APB transfer → wait for completion → return the AXI response.
 
-The bridge accepts AXI4-Lite read and write transactions, converts them into APB4 transactions, waits for APB completion, and returns the corresponding result to the AXI4-Lite side.
+## Project status
 
-The project also includes a **SystemVerilog verification environment** used to exercise normal transactions, protocol corner cases, response handling, wait states, error conditions, and waveform behavior.
+- RTL and testbench compile successfully with Icarus Verilog using SystemVerilog mode.
+- The current directed testbench completes with `ALL AXI4-LITE TO APB4 BRIDGE TESTS PASSED`.
+- The testbench generates `sim/axi_apb_bridge_wave.vcd` during simulation.
+- The passing run covers the directed scenarios listed in the Verification section. It is not an exhaustive or formal proof of protocol compliance.
 
 ---
 
-## 1. Project Overview
+## Table of contents
 
-### What problem does this project solve?
-
-Different components inside an SoC can use different bus protocols.
-
-For example:
-
-```text
-Processor / AXI Interconnect
-          |
-          | AXI4-Lite
-          v
-     AXI4-Lite Slave
-          |
-          | protocol conversion
-          v
-        APB4
-          |
-          v
-      Peripheral
-```
-
-AXI4-Lite and APB4 have different transaction mechanisms.
-
-AXI4-Lite uses:
-
-```text
-VALID / READY handshaking
-```
-
-with independent channels.
-
-APB uses:
-
-```text
-SETUP phase
-     |
-     v
-ACCESS phase
-     |
-     v
-PREADY
-```
-
-Therefore they cannot simply be connected signal-for-signal.
-
-The bridge provides the required:
-
-```text
-request capture
-      +
-FSM control
-      +
-protocol conversion
-      +
-response generation
-```
+1. [Project overview](#1-project-overview)
+2. [Why a bridge is required](#2-why-a-bridge-is-required)
+3. [Project objectives and features](#3-project-objectives-and-features)
+4. [Protocol background](#4-protocol-background)
+5. [Architecture and transaction flow](#5-architecture-and-transaction-flow)
+6. [AXI-to-APB signal mapping](#6-axi-to-apb-signal-mapping)
+7. [RTL implementation](#7-rtl-implementation)
+8. [Transaction behaviour](#8-transaction-behaviour)
+9. [Verification environment](#9-verification-environment)
+10. [Directed verification scenarios](#10-directed-verification-scenarios)
+11. [Simulation results](#11-simulation-results)
+12. [How to build and run](#12-how-to-build-and-run)
+13. [Repository structure and generated files](#13-repository-structure-and-generated-files)
+14. [Design scope and limitations](#14-design-scope-and-limitations)
+15. [Potential future improvements](#15-potential-future-improvements)
+16. [References](#16-references)
 
 ---
 
-# 2. Main Objectives
+## 1. Project overview
 
-The main objectives of this project are:
+System-on-chip designs commonly combine processor cores, memory systems, interconnects, and peripheral blocks. These blocks may use different bus protocols. AXI4-Lite is often used for memory-mapped control and register accesses from a processor or interconnect, while APB is intended for simpler, lower-bandwidth peripheral access.
 
-* Understand the AXI4-Lite protocol.
-* Understand the APB4 protocol.
-* Understand AXI VALID/READY handshaking.
-* Understand independent AXI write address and write data channels.
-* Convert AXI4-Lite write transactions into APB4 writes.
-* Convert AXI4-Lite read transactions into APB4 reads.
-* Generate APB SETUP and ACCESS phases correctly.
-* Handle APB wait states using `PREADY`.
-* Propagate APB error information using `PSLVERR`.
-* Handle AXI response channels.
-* Handle byte strobes using `WSTRB` / `PSTRB`.
-* Implement the bridge using synthesizable SystemVerilog RTL.
-* Verify the bridge using a self-checking SystemVerilog testbench.
-* Debug protocol behavior using simulation waveforms.
+AXI4-Lite and APB4 do not use the same transfer mechanism:
 
----
+- **AXI4-Lite** has five independent channels. Each channel uses a `VALID`/`READY` handshake.
+- **APB4** performs a transfer in two phases: `SETUP` followed by `ACCESS`. The peripheral indicates completion using `PREADY`.
 
-# 3. High-Level Architecture
+The bridge coordinates these different timing models. It accepts and stores AXI request information, controls APB SETUP and ACCESS, waits for the peripheral, captures read data or error status, and provides the matching AXI response.
 
-```text
-                         AXI4-Lite Manager
-                                |
-                +---------------+---------------+
-                |                               |
-                v                               v
-        Write Channels                    Read Channel
-          AW / W                              AR
-                |                               |
-                +---------------+---------------+
-                                |
-                                v
-                     +----------------------+
-                     |   AXI4-Lite to APB4  |
-                     |       BRIDGE         |
-                     |                      |
-                     | Request Capture      |
-                     | FSM / Control        |
-                     | AXI Response Logic   |
-                     +----------+-----------+
-                                |
-                                v
-                              APB4
-                                |
-                                v
-                         APB4 Peripheral
-```
+### Project summary
 
-The overall transaction flow is:
+| Item | Details |
+|---|---|
+| Project | AXI4-Lite to APB4 Bridge |
+| RTL language | SystemVerilog |
+| Main controller | Five-state finite-state machine |
+| AXI side | AXI4-Lite read and write channels |
+| Peripheral side | APB4-style interface with `PSTRB` |
+| Address/data widths used in the current testbench | 32 bits / 32 bits |
+| Verification approach | Directed self-checking SystemVerilog testbench |
+| Simulator | Icarus Verilog |
+| Waveform output | VCD generated by the testbench |
+
+The design is a compact educational bridge implementation. It is not intended to be a complete AXI4 interconnect or a production bridge supporting every optional protocol feature.
+
+## 2. Why a bridge is required
+
+A processor or AXI interconnect may need to access peripherals such as UART, GPIO, timers, and control/status registers. Such peripherals often use APB because it has a simpler transfer protocol than AXI.
+
+A typical connection is:
 
 ```text
-AXI Request
-     |
-     v
-AXI Handshake
-     |
-     v
-Capture Request
-     |
-     v
-APB SETUP
-     |
-     v
-APB ACCESS
-     |
-     v
-Wait for PREADY
-     |
-     v
-Capture APB Result
-     |
-     v
-AXI Response
+       Processor / AXI Interconnect
+                    |
+                    | AXI4-Lite
+                    v
+          +----------------------+
+          |   AXI4-Lite to APB4  |
+          |        Bridge        |
+          +----------+-----------+
+                     |
+                     | APB4
+                     v
+          +----------------------+
+          | Peripheral Interface |
+          | UART / GPIO / Timer  |
+          +----------------------+
 ```
 
-The core mental model is:
+The protocols cannot be connected signal-for-signal because they differ in how requests are accepted and completed.
+
+| AXI4-Lite | APB4 |
+|---|---|
+| Five independent channels | One ordered peripheral-transfer interface |
+| Per-channel `VALID`/`READY` handshake | `SETUP` followed by `ACCESS` |
+| Write address and write data can be accepted separately | A write transfer needs both address and data information |
+| Separate B and R response channels | Completion is indicated by `PREADY` |
+| `BRESP` and `RRESP` carry AXI status | `PSLVERR` indicates an APB transfer error |
+
+The bridge stores the accepted AXI information and controls the APB sequence so that each protocol's timing rules are respected.
+
+## 3. Project objectives and features
+
+The project focuses on the following RTL and verification tasks:
+
+1. Implement an AXI4-Lite to APB4 bridge in synthesizable SystemVerilog.
+2. Accept AXI write address and write data independently.
+3. Support same-cycle, AW-first, and W-first write arrival.
+4. Capture read addresses before starting APB reads.
+5. Generate APB SETUP and ACCESS phases using an FSM.
+6. Keep APB ACCESS active while `PREADY` is low.
+7. Forward write byte strobes from `WSTRB` to `PSTRB`.
+8. Drive `PSTRB` low during APB reads.
+9. Capture APB read data and error status on transfer completion.
+10. Map `PSLVERR` to an AXI `SLVERR` response.
+11. Hold AXI B-channel and R-channel responses until accepted.
+12. Define a deterministic policy for a read accepted along with a complete write.
+13. Verify normal transfers and selected corner cases with a self-checking testbench.
+
+### Key implementation features
+
+- One main five-state FSM controls the APB transaction and AXI response phases.
+- Separate one-entry storage is used for the AXI write-address piece and write-data/strobe piece.
+- The bridge can assemble a write from same-cycle or split AW/W handshakes.
+- A read address can be retained while a higher-priority complete write is serviced.
+- APB transfer control and request payload are held from registered request information.
+- The testbench uses programmable APB wait-state and response behaviour, checks expected AXI results, and reports pass/fail status.
+
+## 4. Protocol background
+
+This section gives the protocol context needed to understand the bridge. It is not a replacement for the complete Arm AMBA specifications.
+
+### 4.1 AXI4-Lite channels
+
+AXI4-Lite uses five channels:
+
+| Channel | Name | Purpose |
+|---|---|---|
+| AW | Write Address | Transfers the write address (`AWADDR`) |
+| W | Write Data | Transfers write data (`WDATA`) and byte strobes (`WSTRB`) |
+| B | Write Response | Returns the write response (`BRESP`) |
+| AR | Read Address | Transfers the read address (`ARADDR`) |
+| R | Read Data / Response | Returns read data (`RDATA`) and status (`RRESP`) |
+
+The channel relationships are:
 
 ```text
-CAPTURE -> TRANSLATE -> WAIT -> RESPOND
+Write:  AW + W  ->  B
+Read:   AR      ->  R
 ```
 
----
+AW and W are independent channels. Their handshakes do not have to occur in the same cycle. A bridge must therefore retain whichever write component arrives first and wait until both components are available before issuing the APB write.
 
-# 4. AXI4-Lite
+### 4.2 VALID/READY handshake
 
-AXI4-Lite is a simplified memory-mapped AXI interface intended primarily for control and register-style accesses.
-
-Unlike full AXI4, AXI4-Lite uses **single-beat transactions** and does not require burst implementation.
-
-The five AXI4-Lite channels are:
-
-| Channel | Meaning              |
-| ------- | -------------------- |
-| AW      | Write Address        |
-| W       | Write Data           |
-| B       | Write Response       |
-| AR      | Read Address         |
-| R       | Read Data / Response |
-
-The easiest way to remember them is:
+A transfer on an AXI channel is accepted at a rising clock edge when both signals are high:
 
 ```text
-WRITE
-
-AW + W
-  |
-  v
- B
+handshake = VALID && READY
 ```
 
-and:
+If `VALID=1` and `READY=0`, the transfer has not yet been accepted. The source keeps `VALID` asserted and the payload stable until the handshake occurs.
 
-```text
-READ
+The bridge uses the handshakes on AW, W, and AR to determine when request information has been accepted. It also uses B and R response handshakes to determine when the corresponding response has been consumed.
 
-AR
- |
- v
- R
-```
+### 4.3 AXI response codes used by the bridge
 
----
+The bridge produces the following response values:
 
-# 5. AXI VALID / READY Handshake
+| Code | Meaning | Bridge behaviour |
+|---|---|---|
+| `2'b00` | `OKAY` | Returned when `PSLVERR=0` |
+| `2'b10` | `SLVERR` | Returned when `PSLVERR=1` |
 
-The most important AXI rule is:
+The implementation does not generate a separate `DECERR` response path.
 
-```text
-TRANSFER = VALID && READY
-```
+### 4.4 APB transfer phases
 
-A transaction occurs on a channel when both `VALID` and `READY` are high in the same clock cycle.
+An APB transfer has two main phases:
 
-For example:
-
-```text
-Cycle 1
-
-VALID = 1
-READY = 0
-
-No transfer
-```
-
-Then:
-
-```text
-Cycle 2
-
-VALID = 1
-READY = 1
-
-Transfer occurs
-```
-
-This rule is fundamental to the bridge and to the verification environment.
-
----
-
-# 6. AXI Write Address Channel
-
-The write address channel carries the address of a write.
-
-Important signals include:
-
-```text
-AWADDR
-AWVALID
-AWREADY
-```
-
-Example:
-
-```text
-AWADDR  = 0x00000010
-AWVALID = 1
-AWREADY = 1
-```
-
-Because:
-
-```text
-AWVALID && AWREADY = 1
-```
-
-the write address is accepted.
-
-The bridge must retain the address if the APB transaction happens later.
-
----
-
-# 7. AXI Write Data Channel
-
-The write data channel carries:
-
-```text
-WDATA
-WSTRB
-WVALID
-WREADY
-```
-
-For example:
-
-```text
-WDATA  = 0xDEADBEEF
-WSTRB  = 4'b1111
-```
-
-The write data is accepted when:
-
-```text
-WVALID && WREADY
-```
-
-occurs.
-
----
-
-# 8. AW and W Are Independent
-
-This is one of the most important concepts in the entire project.
-
-The AXI write address and write data channels are independent.
-
-Therefore the bridge must not assume:
-
-```text
-AWVALID
-```
-
-and:
-
-```text
-WVALID
-```
-
-are always asserted together.
-
-The following are possible transaction timings:
-
-### Case 1 — Same cycle
-
-```text
-Cycle 1:
-
-AWVALID = 1
-WVALID  = 1
-```
-
-### Case 2 — Address first
-
-```text
-Cycle 1:
-AWVALID = 1
-
-Cycle 2:
-WVALID = 1
-```
-
-### Case 3 — Data first
-
-```text
-Cycle 1:
-WVALID = 1
-
-Cycle 2:
-AWVALID = 1
-```
-
-Therefore the bridge needs internal storage for the information it has already received.
-
-Conceptually:
-
-```text
-AW handshake
-     |
-     v
-store address
-
-W handshake
-     |
-     v
-store data + strobe
-
-when required information is available
-     |
-     v
-start APB write
-```
-
-This is a major RTL design point.
-
----
-
-# 9. AXI Write Response
-
-After the APB write completes, the bridge must return a response through the AXI B channel.
-
-Important signals:
-
-```text
-BVALID
-BREADY
-BRESP
-```
-
-The handshake is:
-
-```text
-BVALID && BREADY
-```
-
-The bridge must not discard a response merely because:
-
-```text
-BREADY = 0
-```
-
-The response remains pending until the AXI master accepts it.
-
----
-
-# 10. AXI Read Transaction
-
-AXI reads use:
-
-```text
-AR
-```
-
-for the address and:
-
-```text
-R
-```
-
-for the response.
-
-Example:
-
-```text
-ARADDR  = 0x00000020
-ARVALID = 1
-ARREADY = 1
-```
-
-The bridge captures the address and starts an APB read.
-
-After APB completes:
-
-```text
-PRDATA
-PSLVERR
-```
-
-are converted into:
-
-```text
-RDATA
-RRESP
-```
-
-and the bridge asserts:
-
-```text
-RVALID
-```
-
-The response remains valid until:
-
-```text
-RVALID && RREADY
-```
-
-occurs.
-
----
-
-# 11. APB4
-
-APB is a simple peripheral-oriented bus protocol.
-
-An APB transaction consists primarily of two phases:
-
-```text
-SETUP
-  |
-  v
-ACCESS
-```
-
-APB is intentionally simpler than AXI.
-
-Important APB signals include:
-
-| Signal    | Purpose                 |
-| --------- | ----------------------- |
-| `PADDR`   | Peripheral address      |
-| `PWDATA`  | Write data              |
-| `PWRITE`  | Read/write direction    |
-| `PSTRB`   | Write byte strobes      |
-| `PSEL`    | Peripheral select       |
-| `PENABLE` | ACCESS phase indication |
-| `PREADY`  | Transfer completion     |
-| `PRDATA`  | Read data               |
-| `PSLVERR` | Error indication        |
-
----
-
-# 12. APB SETUP Phase
-
-During SETUP:
+**SETUP**
 
 ```text
 PSEL    = 1
 PENABLE = 0
 ```
 
-The bridge presents the transaction information:
+The bridge selects the peripheral and presents the transfer address and control information.
 
-```text
-PADDR
-PWRITE
-PWDATA
-PSTRB
-```
-
-Example:
-
-```text
-PSEL    = 1
-PENABLE = 0
-PADDR   = 0x10
-PWRITE  = 1
-PWDATA  = 0xDEADBEEF
-PSTRB   = 4'b1111
-```
-
-This is the APB SETUP phase.
-
----
-
-# 13. APB ACCESS Phase
-
-The next phase is ACCESS:
+**ACCESS**
 
 ```text
 PSEL    = 1
 PENABLE = 1
 ```
 
-Example:
+The peripheral completes the transfer when `PREADY=1` during ACCESS. When `PREADY=0`, the transfer is extended by one or more wait cycles. The bridge must keep the transfer active and maintain the required control and payload signals until completion.
+
+### 4.5 APB read and write information
+
+For an APB write, the bridge presents `PWRITE=1`, `PADDR`, `PWDATA`, and `PSTRB`. For an APB read, it presents `PWRITE=0` and captures `PRDATA` when the transfer completes.
+
+`PSLVERR` is sampled on the APB completion cycle. The bridge propagates that status through the appropriate AXI response channel.
+
+## 5. Architecture and transaction flow
+
+The bridge can be viewed as five cooperating functions:
+
+1. **AXI request acceptance:** Detect incoming AW, W, or AR handshakes.
+2. **Request storage:** Preserve the accepted address, write data, and strobes.
+3. **Transaction selection:** Decide whether the available request is a read or write to service.
+4. **APB control:** Generate SETUP and ACCESS and wait for `PREADY`.
+5. **AXI response:** Return read data/status or write status and hold it until the AXI receiver accepts it.
+
+### High-level block view
 
 ```text
-PSEL    = 1
-PENABLE = 1
-PWRITE  = 1
-PADDR   = 0x10
-PWDATA  = 0xDEADBEEF
-```
-
-The bridge then waits for:
-
-```text
-PREADY = 1
-```
-
----
-
-# 14. APB Wait States
-
-One of the important jobs of the bridge is handling APB wait states.
-
-For example:
-
-```text
-Cycle 1
---------
-PSEL    = 1
-PENABLE = 0
-
-SETUP
-```
-
-```text
-Cycle 2
---------
-PSEL    = 1
-PENABLE = 1
-PREADY  = 0
-
-ACCESS / WAIT
-```
-
-```text
-Cycle 3
---------
-PSEL    = 1
-PENABLE = 1
-PREADY  = 0
-
-ACCESS / WAIT
-```
-
-```text
-Cycle 4
---------
-PSEL    = 1
-PENABLE = 1
-PREADY  = 1
-
-TRANSFER COMPLETE
-```
-
-The bridge must remain in ACCESS while:
-
-```text
-PREADY = 0
-```
-
-This is an important corner case for verification.
-
----
-
-# 15. APB Read
-
-For an APB read:
-
-```text
-PWRITE = 0
-```
-
-The peripheral eventually provides:
-
-```text
-PRDATA
-```
-
-When:
-
-```text
-PREADY = 1
-```
-
-the bridge captures the result.
-
-Example:
-
-```text
-PADDR   = 0x20
-PWRITE  = 0
-PRDATA  = 0x12345678
-PREADY  = 1
-PSLVERR = 0
-```
-
-The bridge converts this to the AXI read response:
-
-```text
-RDATA = 0x12345678
-RRESP = OKAY
-```
-
----
-
-# 16. APB Write
-
-For an APB write:
-
-```text
-PWRITE = 1
-```
-
-The bridge supplies:
-
-```text
-PADDR
-PWDATA
-PSTRB
-```
-
-Example:
-
-```text
-PADDR  = 0x10
-PWDATA = 0xA5A5A5A5
-PSTRB  = 4'b1111
-```
-
-The peripheral completes the operation through:
-
-```text
-PREADY
-```
-
----
-
-# 17. AXI-to-APB Signal Mapping
-
-The bridge performs logical signal conversion.
-
-A simplified mapping is:
-
-| AXI4-Lite           | APB4               |
-| ------------------- | ------------------ |
-| `AWADDR` / `ARADDR` | `PADDR`            |
-| `WDATA`             | `PWDATA`           |
-| write transaction   | `PWRITE = 1`       |
-| read transaction    | `PWRITE = 0`       |
-| `WSTRB`             | `PSTRB`            |
-| APB completion      | `PREADY`           |
-| `PRDATA`            | `RDATA`            |
-| `PSLVERR`           | AXI response error |
-
-The exact RTL implementation determines how these signals are registered and controlled.
-
----
-
-# 18. WSTRB and PSTRB
-
-For a 32-bit data bus:
-
-```text
-32 bits = 4 bytes
-```
-
-Therefore four byte lanes exist.
-
-AXI:
-
-```text
-WSTRB[3:0]
-```
-
-APB4:
-
-```text
-PSTRB[3:0]
-```
-
-Conceptually:
-
-```text
-WSTRB -> PSTRB
-```
-
-Example:
-
-```text
-WDATA = 32'h11223344
-WSTRB = 4'b1111
-```
-
-means all four byte lanes are enabled.
-
-Another example:
-
-```text
-WSTRB = 4'b0001
-```
-
-enables only one byte lane.
-
-The verification environment should exercise multiple strobe patterns when the implementation supports them.
-
----
-
-# 19. APB Error Handling
-
-APB can report an error through:
-
-```text
-PSLVERR
-```
-
-For example:
-
-```text
-PREADY  = 1
-PSLVERR = 1
-```
-
-The bridge must translate this into the appropriate AXI error response.
-
-Conceptually:
-
-```text
-PSLVERR = 0
-        |
-        v
-AXI success response
-
-PSLVERR = 1
-        |
-        v
-AXI error response
-```
-
-This prevents an APB failure from being incorrectly reported as a successful AXI transaction.
-
----
-
-# 20. Bridge FSM
-
-The bridge naturally requires a finite state machine because a transaction takes multiple clock cycles.
-
-A conceptual FSM is:
-
-```text
-             +------+
-             | IDLE |
-             +--+---+
-                |
-                | request accepted
-                v
-          +-----------+
-          | APB_SETUP |
-          +-----+-----+
-                |
-                v
-          +-----------+
-          | APB_ACCESS|
-          +-----+-----+
-                |
-          +-----+------+
-          |            |
-      PREADY=0      PREADY=1
-          |            |
-          |            v
-          |       response
-          |            |
-          +            v
-                    IDLE
-```
-
-The final response path depends on whether the transaction was:
-
-```text
-WRITE
-```
-
-or:
-
-```text
-READ
-```
-
----
-
-# 21. Why Request Registers Are Required
-
-AXI and APB do not necessarily complete their work in the same clock.
-
-For example:
-
-```text
-Cycle 1:
-AW handshake
-
-Cycle 2:
-W handshake
-
-Cycle 3:
-APB SETUP
-
-Cycle 4:
-APB ACCESS
-
-Cycle 5:
-PREADY = 1
-```
-
-The AXI address from Cycle 1 cannot simply be assumed to remain available.
-
-Therefore it should be stored.
-
-Conceptually:
-
-```text
-AXI input
-   |
-   v
-register
-   |
-   v
-FSM
-   |
-   v
-APB output
-```
-
-This pattern is common in real RTL interfaces.
-
----
-
-# 22. RTL Design Structure
-
-The bridge RTL can conceptually be divided into:
-
-```text
-1. AXI request capture
-2. Request state tracking
-3. FSM
-4. APB output control
-5. APB response capture
-6. AXI response generation
-7. Reset logic
-```
-
-A clean implementation separates:
-
-```text
-sequential state/register logic
-```
-
-from:
-
-```text
-combinational next-state/output logic
-```
-
----
-
-# 23. SystemVerilog RTL
-
-This project uses SystemVerilog-oriented RTL constructs such as:
-
-```systemverilog
-logic
-always_ff
-always_comb
-typedef enum
-parameter
-```
-
-Sequential logic example:
-
-```systemverilog
-always_ff @(posedge clk) begin
-
-    if (reset) begin
-        state <= IDLE;
-    end
-    else begin
-        state <= next_state;
-    end
-
-end
-```
-
-Combinational logic example:
-
-```systemverilog
-always_comb begin
-
-    next_state = state;
-
-    case (state)
-
-        IDLE:
-            begin
-                // request detection
-            end
-
-        APB_SETUP:
-            begin
-                // move toward ACCESS
-            end
-
-        APB_ACCESS:
-            begin
-                // wait for PREADY
-            end
-
-        default:
-            begin
-                next_state = IDLE;
-            end
-
-    endcase
-
-end
-```
-
-The exact coding style should always follow the actual RTL in this repository.
-
----
-
-# 24. Why `always_ff`?
-
-`always_ff` clearly communicates that a block represents sequential logic.
-
-Use it for things such as:
-
-```text
-FSM state
-address registers
-data registers
-response registers
-transaction flags
-```
-
----
-
-# 25. Why `always_comb`?
-
-`always_comb` is appropriate for combinational decisions such as:
-
-```text
-next_state
-APB control signals
-decode logic
-ready logic
-```
-
-Provide complete assignments so unintended latch inference is avoided.
-
-A safe pattern is:
-
-```systemverilog
-always_comb begin
-
-    next_state = state;
-
-    psel    = 1'b0;
-    penable = 1'b0;
-    pwrite  = 1'b0;
-
-    ...
-end
-```
-
----
-
-# 26. Verification Architecture
-
-The verification environment follows:
-
-```text
-                SystemVerilog Testbench
+                 AXI4-Lite Manager
                          |
               +----------+----------+
+              |                     |
+          AW / W                   AR
               |                     |
               v                     v
-        AXI Stimulus          APB Peripheral
-              |                     Model
-              |                     |
-              +----------+----------+
-                         |
-                         v
-                       DUT
-                         |
-                         v
-                      Checks
-                         |
-                    PASS / FAIL
+       +----------------------------------+
+       |        Request Capture           |
+       |  AW address / W data + strobe    |
+       |          AR address              |
+       +----------------+-----------------+
+                        |
+                        v
+       +----------------------------------+
+       |       Five-State Control FSM      |
+       | IDLE -> SETUP -> ACCESS           |
+       |                 -> BRESP / RDATA  |
+       +----------------+-----------------+
+                        |
+                        v
+                 APB4 Interface
+                        |
+                        v
+                   Peripheral
 ```
 
-The testbench should not simply generate signals.
-
-It should determine whether the DUT behaves correctly.
-
----
-
-# 27. Self-Checking Verification
-
-A self-checking testbench compares:
+### Write transaction flow
 
 ```text
-EXPECTED
-   vs
-ACTUAL
+AW handshake ----> Store write address -----+
+                                             +--> Complete write request
+W handshake -----> Store data and WSTRB -----+          |
+                                                        v
+                                                   APB SETUP
+                                                        |
+                                                        v
+                                                   APB ACCESS
+                                                        |
+                                                Wait while PREADY=0
+                                                        |
+                                              Complete when PREADY=1
+                                                        |
+                                                        v
+                                                  Capture PSLVERR
+                                                        |
+                                                        v
+                                                 AXI B response
+                                                        |
+                                               Hold until B handshake
 ```
 
-Example:
+### Read transaction flow
+
+```text
+AR handshake -> Store read address -> APB SETUP -> APB ACCESS
+                                                   |
+                                          Wait while PREADY=0
+                                                   |
+                                         Complete when PREADY=1
+                                                   |
+                                      Capture PRDATA and PSLVERR
+                                                   |
+                                                   v
+                                             AXI R response
+                                                   |
+                                           Hold until R handshake
+```
+
+## 6. AXI-to-APB signal mapping
+
+| AXI4-Lite information | APB4 signal / result | Description |
+|---|---|---|
+| `AWADDR` | `PADDR` on a write | Captured write address |
+| `ARADDR` | `PADDR` on a read | Captured read address |
+| `WDATA` | `PWDATA` | Captured write data |
+| `WSTRB` | `PSTRB` | Forwarded on writes |
+| Write operation | `PWRITE=1` | Selects APB write direction |
+| Read operation | `PWRITE=0` | Selects APB read direction |
+| `PREADY` during ACCESS | APB completion | Allows the FSM to leave ACCESS |
+| `PRDATA` | `RDATA` | Returned as AXI read data |
+| `PSLVERR` | `BRESP` or `RRESP` | Converted to `OKAY` or `SLVERR` |
+
+### Byte-strobe mapping
+
+The current testbench uses a 32-bit data path, which contains four byte lanes. Each strobe bit controls the corresponding eight data bits.
+
+| Strobe bit | Byte lane |
+|---|---|
+| `WSTRB[0]` / `PSTRB[0]` | `WDATA[7:0]` |
+| `WSTRB[1]` / `PSTRB[1]` | `WDATA[15:8]` |
+| `WSTRB[2]` / `PSTRB[2]` | `WDATA[23:16]` |
+| `WSTRB[3]` / `PSTRB[3]` | `WDATA[31:24]` |
+
+Examples used by the verification:
+
+- `4'b0101` enables byte lanes 0 and 2.
+- `4'b1010` enables byte lanes 1 and 3.
+- `4'b1111` enables all four byte lanes.
+- During an APB read, `PSTRB` is driven low.
+
+## 7. RTL implementation
+
+### 7.1 Module interface and parameters
+
+The bridge is implemented in `rtl/axi_apb_bridge.sv`. The module declares address-width and data-width parameters, with 32-bit defaults. The current testbench instantiates the design with a 32-bit address and 32-bit data path.
+
+The AXI-side interface includes the AW, W, B, AR, and R channel signals. The APB-side interface includes the address, write data, byte strobe, direction, select, enable, ready, read data, and error signals used by this design.
+
+The module uses a shared clock and a synchronous, active-high reset input named `rst`. It does not expose every optional AXI or APB signal; the interface is a deliberately compact subset for this project.
+
+### 7.2 Five-state finite-state machine
+
+The control FSM uses five states:
+
+| State | Function | Main behaviour |
+|---|---|---|
+| `ST_IDLE` | Wait for request information | Accepts available AXI request pieces and selects a request to service |
+| `ST_APB_SETUP` | APB SETUP phase | `PSEL=1`, `PENABLE=0` |
+| `ST_APB_ACCESS` | APB ACCESS phase | `PSEL=1`, `PENABLE=1`; remains here while `PREADY=0` |
+| `ST_BRESP` | AXI write response | Asserts `BVALID` and holds the response until `BREADY` is accepted |
+| `ST_RDATA` | AXI read response | Asserts `RVALID` and holds read data/status until `RREADY` is accepted |
+
+The FSM controls one APB transfer at a time. The response state is selected according to whether the completed APB operation was a read or a write.
+
+### 7.3 Request buffers
+
+The bridge stores incoming request pieces so that the APB transfer does not depend on the AXI master continuing to drive the original request after a handshake.
+
+| Stored information | Purpose |
+|---|---|
+| Write address buffer | Retains the accepted `AWADDR` until write data is also available |
+| Write data buffer | Retains accepted `WDATA` |
+| Write strobe buffer | Retains accepted `WSTRB` with the write data |
+| Read address buffer | Retains an accepted `ARADDR` until the read is serviced |
+| Request-valid flags | Identify which request pieces have been captured and are pending |
+| Transaction-direction register | Selects APB read or write operation |
+| Response registers | Hold `BRESP`, `RDATA`, and `RRESP` as required |
+
+### 7.4 Independent AW and W acceptance
+
+The RTL detects the channel handshakes separately:
 
 ```systemverilog
-if (actual_data !== expected_data) begin
-
-    $error(
-        "[FAIL] expected=%h actual=%h",
-        expected_data,
-        actual_data
-    );
-
-end
+aw_fire = awvalid && awready;
+w_fire  = wvalid  && wready;
 ```
 
-When they match:
+The address and data/strobe are captured independently. The write can begin when both pieces are available, whether they arrive in the same cycle or in different cycles.
+
+Conceptually, the request-complete condition accounts for both:
+
+- a request piece that was stored on an earlier cycle; and
+- a request piece being accepted on the current cycle.
+
+This is what allows same-cycle, AW-first, and W-first writes.
+
+### 7.5 READY generation and handshake boundaries
+
+The revised implementation generates the AW, W, and AR READY outputs from the bridge's IDLE state and the corresponding request-buffer valid flags. The READY equations do not depend combinationally on the live AXI `VALID` inputs.
+
+A channel transfer is counted only when its own `VALID` and `READY` are both high at the active clock edge. The bridge uses the captured request registers after the handshake.
+
+### 7.6 Read/write selection and deferred read behaviour
+
+The design has one APB transaction engine, so it cannot execute a read and a write on the APB interface at the same time.
+
+When a complete write and a read-address request are accepted together, the write is selected first. The accepted read address is retained in the read-address buffer and is serviced after the write response path completes and the controller returns to request acceptance.
+
+This is a defined priority policy in the current implementation. It is not a general high-throughput arbiter or a multi-entry transaction queue.
+
+### 7.7 APB output generation
+
+The APB phase outputs are controlled by the FSM:
+
+| FSM phase | `PSEL` | `PENABLE` |
+|---|---:|---:|
+| IDLE | 0 | 0 |
+| SETUP | 1 | 0 |
+| ACCESS | 1 | 1 |
+| Response | 0 | 0 |
+
+The address, direction, write data, and strobe are driven from the stored request information. The revised RTL uses the write strobe for APB writes and drives `PSTRB` low for APB reads.
+
+### 7.8 APB completion and AXI response generation
+
+The FSM remains in `ST_APB_ACCESS` until `PREADY` is high. On the completion edge:
+
+- For a write, the bridge captures the mapped response status and enters `ST_BRESP`.
+- For a read, the bridge captures `PRDATA` and mapped response status and enters `ST_RDATA`.
+
+The error mapping used by the RTL is:
 
 ```text
-[PASS]
+PSLVERR = 0  ->  AXI response = 2'b00 (OKAY)
+PSLVERR = 1  ->  AXI response = 2'b10 (SLVERR)
 ```
 
-This is much stronger than manually looking at every waveform.
+### 7.9 Response backpressure
 
----
+The write response remains in `ST_BRESP` while `BREADY` is low. The read response remains in `ST_RDATA` while `RREADY` is low. This keeps the response valid and its payload available until the corresponding AXI response handshake is accepted.
 
-# 28. AXI Write Test
+### 7.10 Reset behaviour
 
-Example test:
+The module uses a synchronous, active-high `rst`. When reset is sampled on a rising clock edge, the FSM returns to `ST_IDLE`, request-valid flags are cleared, and response/request registers are reset to their initial values. The testbench includes reset assertion during a stalled APB ACCESS and checks that the bridge cancels the in-flight transfer and can accept a later transaction.
 
-```text
-Address = 0x00000010
-Data    = 0xDEADBEEF
-WSTRB   = 1111
-```
+## 8. Transaction behaviour
 
-The testbench should verify:
+### 8.1 Same-cycle write arrival
 
-```text
-AW handshake
-W handshake
-APB PADDR
-APB PWRITE
-APB PWDATA
-APB PSTRB
-APB completion
-BVALID
-BRESP
-```
+AW and W are accepted on the same rising edge. The bridge captures the write address, data, and strobe, recognises that the complete write request is available, and begins the APB sequence.
 
----
+### 8.2 AW-first write
 
-# 29. AXI Read Test
+The bridge first accepts and stores `AWADDR`. It waits for the W-channel handshake. Once `WDATA` and `WSTRB` are captured, it has the complete write request and starts APB SETUP.
 
-Example:
+### 8.3 W-first write
 
-```text
-Address = 0x00000020
-APB PRDATA = 0x12345678
-```
+The bridge first accepts and stores `WDATA` and `WSTRB`. It waits for the AW-channel handshake. Once `AWADDR` is captured, it starts the APB write.
 
-Check:
+### 8.4 Read
 
-```text
-AR handshake
-APB PADDR
-PWRITE = 0
-PREADY
-PRDATA
-RDATA
-RRESP
-RVALID
-```
+The bridge accepts and stores `ARADDR`, selects read direction, performs APB SETUP and ACCESS, captures `PRDATA` and `PSLVERR` on the completion edge, and returns `RDATA`, `RRESP`, and `RVALID`.
 
----
+### 8.5 Simultaneous read/write acceptance
 
-# 30. AW/W Ordering Tests
+The directed testbench presents a complete write and a read address together. The bridge services the write first and then services the buffered read. The testbench checks the APB transaction order.
 
-These tests are particularly important.
+### 8.6 APB wait states
 
-### Test A — AW and W together
+When `PREADY=0` during ACCESS, the bridge stays in `ST_APB_ACCESS`. The APB transfer remains selected and enabled until `PREADY` becomes high. The testbench exercises both read and write wait-state cases.
 
-```text
-AWVALID = 1
-WVALID  = 1
-```
+### 8.7 Error response
 
-### Test B — AW first
+When the APB model asserts `PSLVERR` on the completion cycle, the bridge returns `SLVERR` on the corresponding AXI response. The testbench checks both read and write error propagation.
 
-```text
-Cycle 1:
-AW handshake
+### 8.8 Reset during ACCESS
 
-Cycle 2:
-W handshake
-```
+The testbench holds the APB transfer in ACCESS without completion, asserts reset, and checks that the bridge exits the active transfer. It then performs a new write to check recovery after reset.
 
-### Test C — W first
+## 9. Verification environment
 
-```text
-Cycle 1:
-W handshake
+The verification environment is implemented in `tb/axi_apb_bridge_tb.sv`. It instantiates the bridge, generates the clock and reset, drives AXI requests, models APB responses, and checks the resulting behaviour.
 
-Cycle 2:
-AW handshake
-```
+### 9.1 Testbench structure
 
-The bridge should preserve the complete transaction information.
+The testbench includes:
 
----
+- AXI-side signals connected to the DUT.
+- A clock generator with a 10 ns period.
+- Reset sequencing.
+- AXI transaction tasks for normal writes, split AW/W writes, and reads.
+- An APB peripheral model with programmable read data, wait cycles, and error response.
+- APB access logging to check the order of serviced transactions.
+- Response checks and timeout protection.
+- VCD waveform dumping to `sim/axi_apb_bridge_wave.vcd`.
 
-# 31. APB Wait-State Test
+### 9.2 APB peripheral model
 
-The APB peripheral model can deliberately hold:
+The APB model supplies `PREADY`, `PRDATA`, and `PSLVERR` to the bridge. It can delay completion for a configured number of ACCESS cycles, return a selected read-data value, and assert an error for a transaction.
 
-```text
-PREADY = 0
-```
+The testbench also monitors APB phase behaviour and selected payload stability conditions during wait states. This lets the regression check more than just the final AXI response value.
 
-for multiple cycles.
+### 9.3 Self-checking checks
 
-Example:
+The current testbench includes checks for:
 
-```text
-SETUP
-   |
-   v
-ACCESS / PREADY=0
-   |
-   v
-ACCESS / PREADY=0
-   |
-   v
-ACCESS / PREADY=1
-```
+- Expected read data and AXI response codes.
+- AW-first and W-first write handling.
+- Partial write-strobe forwarding.
+- `PSTRB` being zero during APB reads.
+- APB SETUP preceding ACCESS.
+- APB select/enable remaining asserted during ACCESS wait cycles.
+- APB address, direction, and write payload/strobe remaining stable during wait states.
+- B-channel and R-channel response stability during configured backpressure.
+- APB error propagation to AXI `SLVERR`.
+- Write-before-read ordering for the simultaneous acceptance scenario.
+- Reset cancellation and post-reset transaction recovery.
+- Timeouts for waiting on request handshakes and AXI responses.
 
-Check that the bridge does not terminate ACCESS early.
+The testbench uses directed tasks and explicit comparisons. It does not implement a comprehensive APB register file with a full transaction scoreboard, constrained-random stimulus, or functional coverage.
 
----
+## 10. Directed verification scenarios
 
-# 32. APB Error Test
+The following scenarios were run in the passing simulation:
 
-Force:
+| # | Scenario | What the test checks | Result |
+|---:|---|---|---|
+| 1 | Normal full-strobe write | AXI write accepted and APB write information forwarded | PASS |
+| 2 | Normal read | APB read data returned through AXI R channel | PASS |
+| 3 | AW-first write | Address accepted before write data | PASS |
+| 4 | W-first write | Write data accepted before address; strobe `0101` forwarded | PASS |
+| 5 | APB read wait states | ACCESS remains active for two wait cycles and completes on the third ACCESS cycle | PASS |
+| 6 | APB write wait states | Delayed write completion and partial strobe `1010` | PASS |
+| 7 | B-channel backpressure | Write response remains valid during three cycles of `BREADY` low | PASS |
+| 8 | R-channel backpressure | Read response remains valid during three cycles of `RREADY` low | PASS |
+| 9 | APB error propagation | Read and write `PSLVERR` map to AXI `SLVERR` | PASS |
+| 10 | Simultaneous read/write acceptance | Complete write is serviced before buffered read | PASS |
+| 11 | Reset during stalled ACCESS | Reset cancels the active APB transfer | PASS |
+| 12 | Post-reset recovery | A new write completes after reset recovery | PASS |
 
-```text
-PSLVERR = 1
-```
+### Selected transaction values from the simulation log
 
-during a completed APB transfer.
+| Operation | Address | Data | Strobe / returned data | Outcome |
+|---|---:|---:|---:|---|
+| Normal write | `0x00001000` | `0xDEADBEEF` | `WSTRB=0xF` | PASS |
+| Normal read | `0x00002000` | — | `RDATA=0x12345678` | PASS |
+| AW-first write | `0x00002500` | `0x11223344` | `WSTRB=0xF` | PASS |
+| W-first write | `0x00002700` | `0x55667788` | `WSTRB=0x5` | PASS |
+| Read with wait states | `0x00002600` | — | `RDATA=0x87654321` | PASS |
+| Write with wait states | `0x00002800` | `0x89ABCDEF` | `WSTRB=0xA` | PASS |
+| Write with APB error | `0x00004100` | `0xFACECAFE` | `PSLVERR=1` | `SLVERR` checked |
+| Read with APB error | `0x00004200` | — | `RDATA=0xFEEDC0DE`, `PSLVERR=1` | `SLVERR` checked |
+| Post-reset write | `0x00006200` | `0x1234ABCD` | `WSTRB=0xF` | PASS |
 
-Verify that the AXI response is an error response.
+## 11. Simulation results
 
-This test is important because it validates actual protocol conversion rather than only successful traffic.
+The revised RTL and testbench were compiled and run in the project directory using Icarus Verilog.
 
----
+### Compilation
 
-# 33. AXI Response Backpressure
-
-Test:
-
-```text
-BVALID = 1
-BREADY = 0
-```
-
-The response must remain pending.
-
-Likewise:
-
-```text
-RVALID = 1
-RREADY = 0
-```
-
-must not cause the read response to disappear.
-
-The general rule is:
-
-```text
-VALID remains asserted until handshake.
-```
-
----
-
-# 34. Reset Test
-
-Reset should return the bridge to a known state.
-
-Typical expectations:
-
-```text
-FSM -> IDLE
-AXI response VALID -> inactive
-APB PSEL -> inactive
-APB PENABLE -> inactive
-pending requests -> cleared
-```
-
-The exact reset polarity and implementation should match the RTL.
-
----
-
-# 35. Corner Cases
-
-Important corner cases include:
-
-```text
-AW arrives before W
-W arrives before AW
-AW and W arrive together
-APB PREADY delayed
-APB PSLVERR asserted
-BREADY delayed
-RREADY delayed
-Back-to-back write transactions
-Back-to-back read transactions
-Read after write
-Write after read
-Different write strobes
-Reset between transactions
-```
-
-The purpose is to verify behavior at protocol boundaries, not just the simplest successful path.
-
----
-
-# 36. Waveform Analysis
-
-GTKWave can be used to inspect the actual timing of the transaction.
-
-For an AXI write inspect:
-
-```text
-AWVALID
-AWREADY
-AWADDR
-
-WVALID
-WREADY
-WDATA
-WSTRB
-
-BVALID
-BREADY
-BRESP
-```
-
-For APB inspect:
-
-```text
-PSEL
-PENABLE
-PADDR
-PWRITE
-PWDATA
-PSTRB
-PREADY
-PRDATA
-PSLVERR
-```
-
----
-
-# 37. What a Correct APB Waveform Should Show
-
-For a normal APB transfer:
-
-```text
-          SETUP            ACCESS
-
-PSEL       1                 1
-PENABLE    0                 1
-PADDR      valid             valid
-PWRITE     valid             valid
-PWDATA     valid             valid
-PREADY                       1
-```
-
-For a wait-state transfer:
-
-```text
-          SETUP       ACCESS       ACCESS       ACCESS
-
-PSEL        1           1            1            1
-PENABLE     0           1            1            1
-PREADY                  0            0            1
-```
-
-The bridge must remain in ACCESS until completion.
-
----
-
-# 38. Debugging Method
-
-When a test fails, do not inspect the entire waveform randomly.
-
-Follow the transaction from left to right:
-
-```text
-1. Did AXI request arrive?
-2. Did VALID/READY handshake?
-3. Was the request captured?
-4. Did the FSM change state?
-5. Did APB SETUP occur?
-6. Did APB ACCESS occur?
-7. Did PREADY arrive?
-8. Was PRDATA/PSLVERR captured?
-9. Was the correct AXI response generated?
-10. Did the response handshake?
-```
-
-Find the **first point where the behavior becomes incorrect**.
-
-That is usually much faster than starting with the final error.
-
----
-
-# 39. Common RTL Mistakes
-
-### Mistake 1 — Assuming AW and W arrive together
-
-This breaks the independent-channel nature of AXI.
-
-### Mistake 2 — Losing the captured address
-
-Using a live AXI address after the request has already been accepted can produce incorrect APB transactions.
-
-### Mistake 3 — Leaving ACCESS when PREADY is low
-
-If:
-
-```text
-PREADY = 0
-```
-
-the bridge should keep the APB transfer active.
-
-### Mistake 4 — Dropping BVALID/RVALID too early
-
-The AXI response must remain available until accepted.
-
-### Mistake 5 — Ignoring PSLVERR
-
-An APB error must not become an AXI success response.
-
-### Mistake 6 — Incorrect strobe handling
-
-Byte-lane information must be transferred consistently.
-
-### Mistake 7 — Stale request state after reset
-
-Transaction flags and stored request information should be reset appropriately.
-
----
-
-# 40. Simulation
-
-The project is intended to be simulated using the RTL tools used during development.
-
-Typical Icarus Verilog compilation:
+Command:
 
 ```bash
-iverilog -g2012 \
-    -o sim/axi_apb_bridge_sim \
-    rtl/axi_apb_bridge.sv \
-    tb/axi_apb_bridge_tb.sv
+iverilog -g2012 -Wall -s axi_apb_bridge_tb \
+  -o sim/axi_apb_bridge_sim \
+  rtl/axi_apb_bridge.sv tb/axi_apb_bridge_tb.sv
 ```
 
-Run:
+Observed result: the command returned to the shell without displaying warnings or errors.
+
+### Simulation
+
+Command:
 
 ```bash
 vvp sim/axi_apb_bridge_sim
 ```
 
-If the testbench generates a VCD:
+The simulation printed the individual `[PASS]` messages for the directed scenarios and ended with:
 
-```bash
-GDK_BACKEND=x11 gtkwave sim/<waveform>.vcd
+```text
+====================================================
+ ALL AXI4-LITE TO APB4 BRIDGE TESTS PASSED
+====================================================
+tb/axi_apb_bridge_tb.sv:638: $finish called at 1010000 (1ps)
 ```
 
-The exact file names should match the final repository contents.
+The testbench also generated:
 
----
+```text
+sim/axi_apb_bridge_wave.vcd
+```
 
-# 41. Verification Results
+The VCD file was confirmed to exist and was 13 KB in the recorded run. The waveform was not manually inspected as part of this verification run; the pass result is based on the self-checking testbench output.
 
-Final results should be recorded from the actual simulation.
+### Interpretation of the result
 
-| Verification Area     | Result        |
-| --------------------- | ------------- |
-| Reset                 | To be updated |
-| AXI Write             | To be updated |
-| AXI Read              | To be updated |
-| AW/W ordering         | To be updated |
-| APB SETUP             | To be updated |
-| APB ACCESS            | To be updated |
-| APB wait states       | To be updated |
-| APB error             | To be updated |
-| AXI response handling | To be updated |
-| Strobe handling       | To be updated |
-| Corner cases          | To be updated |
-| Final regression      | To be updated |
+The observed run establishes that the current RTL passed the directed checks implemented in the current testbench for the tested 32-bit configuration. It does not establish exhaustive protocol compliance, correctness for every parameter value, or correctness under every possible AXI/APB timing sequence.
 
-**The final result will only be marked PASS after the current RTL and testbench are executed together.**
+## 12. How to build and run
 
----
+Run these commands from the root of the repository, where the `rtl`, `tb`, and `sim` directories are present.
 
-# 42. Project Files
+### Step 1: Compile
 
-Recommended repository organization:
+```bash
+iverilog -g2012 -Wall -s axi_apb_bridge_tb \
+  -o sim/axi_apb_bridge_sim \
+  rtl/axi_apb_bridge.sv tb/axi_apb_bridge_tb.sv
+```
+
+The `-g2012` option enables SystemVerilog 2012 support. `-Wall` enables compiler warnings, `-s axi_apb_bridge_tb` selects the testbench as the simulation top, and `-o` specifies the output executable.
+
+### Step 2: Run the simulation
+
+```bash
+vvp sim/axi_apb_bridge_sim
+```
+
+A successful run should end with:
+
+```text
+ALL AXI4-LITE TO APB4 BRIDGE TESTS PASSED
+```
+
+If compilation reports an error, resolve it before running `vvp`. If the simulation reports a `[FAIL]` message or timeout, use the first failing check and the associated transaction to begin debugging.
+
+## 13. Repository structure and generated files
+
+The project uses the following directory layout:
 
 ```text
 AXI4_Lite_APB4_Bridge/
-│
-├── README.md
-│
-├── rtl/
-│   └── axi_apb_bridge.sv
-│
-├── tb/
-│   └── axi_apb_bridge_tb.sv
-│
-├── sim/
-│   └── waveform files
-│
-├── docs/
-│   └── study material
-│
-└── results/
-    └── test results
+|
+|-- README.md
+|-- rtl/
+|   `-- axi_apb_bridge.sv
+|-- tb/
+|   `-- axi_apb_bridge_tb.sv
+|-- sim/
+|   |-- axi_apb_bridge_sim       # Generated simulation executable
+|   `-- axi_apb_bridge_wave.vcd  # Generated waveform dump
+`-- docs/
+    `-- AXI4_Lite_APB4_Bridge_Complete_Study_Guide.md  # Optional study notes
 ```
 
-The exact file names should follow the source files uploaded to the repository.
+The executable and VCD are generated outputs, not RTL source. They can be regenerated by following the build and run instructions. A repository may choose to keep generated simulation outputs locally rather than commit them; the source RTL, testbench, and README are the essential project files.
 
----
+## 14. Design scope and limitations
 
-# 43. Skills Demonstrated
+The current implementation and passing run demonstrate the features listed in this README. The following boundaries should be kept clear when describing the project:
 
-This project demonstrates practical work with:
+- This is an **AXI4-Lite** bridge, not a full AXI4 burst-capable bridge.
+- The APB controller uses one main FSM and services one APB transfer at a time.
+- The request buffers are one-entry storage, not general transaction queues for multiple outstanding requests.
+- The implementation uses a synchronous, active-high `rst` input.
+- The current testbench verifies a 32-bit address and 32-bit data configuration. Other parameter combinations have not been established by this run.
+- The module exposes a compact set of AXI/APB signals and does not implement every optional protocol signal or feature.
+- Verification is directed. It does not include UVM, constrained-random traffic, formal verification, or functional coverage.
+- The APB model and access log provide useful checks, but the testbench is not a complete APB register-model scoreboard.
+- A VCD is generated, but manual waveform inspection was not performed for the recorded passing run.
 
-```text
-SystemVerilog
-RTL Design
-Finite State Machines
-Sequential Logic
-Combinational Logic
-AXI4-Lite
-APB4
-VALID/READY Handshaking
-Memory-Mapped Interfaces
-Protocol Conversion
-Request Capture
-Response Handling
-Byte Strobes
-Wait-State Handling
-Error Propagation
-Self-Checking Testbenches
-Waveform Debugging
-Icarus Verilog
-GTKWave
-```
+These are scope boundaries, not failures of the directed tests that were executed.
 
----
+## 15. Potential future improvements
 
-# 44. Interview Explanation
+Possible extensions for a later revision include:
 
-A concise explanation of the project:
+1. Add a simple APB register model and compare read-after-write behaviour against expected register contents.
+2. Expand expected-value checks for every APB transfer's address, direction, data, and strobe.
+3. Test more APB wait-state lengths and additional byte-strobe patterns.
+4. Add constrained-random legal AXI request sequences and repeatable seeds.
+5. Add SystemVerilog assertions for request, response, and APB phase stability properties.
+6. Add functional coverage for AW/W ordering, wait-state counts, error outcomes, and response stalls.
+7. Exercise additional supported parameter configurations.
+8. Perform a manual GTKWave review of normal transfers, wait states, backpressure, arbitration, and reset.
 
-> I designed an AXI4-Lite to APB4 bridge in SystemVerilog. The bridge accepts AXI4-Lite read and write transactions, captures the required request information, converts the transaction into the APB4 SETUP and ACCESS phases, waits for APB completion through PREADY, and then generates the corresponding AXI response. I also developed a SystemVerilog verification environment to test normal transactions, independent AXI write-channel timing, APB wait states, APB errors, response backpressure, and corner cases, using waveform analysis to debug transaction-level behavior.
+Each extension should be implemented and verified separately. The README should be updated only when the corresponding behaviour is present in the RTL and demonstrated by the testbench.
 
-This explanation should be adjusted to exactly match the final RTL and verification environment.
+## 16. References
 
----
+- [Arm AMBA specifications](https://www.arm.com/architecture/system-architectures/amba/amba-specifications)
+- [Arm AMBA AXI and ACE Protocol Specification, IHI0022](https://developer.arm.com/documentation/ihi0022/latest/)
+- [Arm AMBA APB Protocol Specification, IHI0024](https://developer.arm.com/documentation/ihi0024/latest/)
 
-# 45. Why This Project Matters for RTL Design
-
-The project combines several important RTL concepts:
-
-```text
-           Protocol
-              |
-              v
-        +-----------+
-        |    FSM    |
-        +-----------+
-              |
-              v
-       State Registers
-              |
-              v
-       Signal Translation
-              |
-              v
-        APB Transaction
-              |
-              v
-        AXI Response
-```
-
-The main learning is not simply how to memorize AXI or APB signals.
-
-It is understanding how to design hardware that:
-
-```text
-accepts a request
-      ->
-remembers it
-      ->
-executes it using another protocol
-      ->
-waits for completion
-      ->
-returns the result
-```
-
----
-
-# 46. Relationship to Other RTL Projects
-
-This project demonstrates a different class of RTL skill from a synchronous FIFO.
-
-### Parameterized FIFO
-
-```text
-data storage
-     |
-     v
-pointers
-     |
-     v
-count
-     |
-     v
-full / empty
-```
-
-Focus:
-
-```text
-core sequential RTL
-boundary conditions
-parameterization
-data movement
-```
-
-### AXI4-Lite → APB4 Bridge
-
-```text
-AXI
- |
- v
-handshake
- |
- v
-FSM
- |
- v
-APB
- |
- v
-response
-```
-
-Focus:
-
-```text
-protocol RTL
-FSM control
-transaction tracking
-interface conversion
-verification
-```
-
-Together they demonstrate both core RTL design and interface/protocol RTL.
-
----
-
-# 47. Scope
-
-This project intentionally focuses on:
-
-```text
-AXI4-Lite
-APB4
-SystemVerilog RTL
-Protocol conversion
-Self-checking verification
-Simulation
-Waveform debugging
-```
-
-It does not attempt to implement every feature of full AXI4.
-
-In particular, AXI4-Lite is being used for single-beat register-style transactions.
-
-Possible advanced extensions are listed separately as future work.
-
----
-
-# 48. Future Improvements
-
-Potential future improvements include:
-
-```text
-Constrained-random verification
-SystemVerilog assertions
-Functional coverage
-Formal verification
-More extensive APB peripheral modeling
-More comprehensive protocol checking
-Configurable address/data widths
-Additional corner-case scenarios
-Reusable verification components
-UVM-based verification
-```
-
-These are future improvements and are not automatically claims about the current implementation.
-
----
-
-# 49. Final Mental Model
-
-Remember the project as:
-
-```text
-                         AXI4-Lite
-                            |
-                            v
-                     +-------------+
-                     |   CAPTURE   |
-                     +------+------+
-                            |
-                            v
-                         AXI FSM
-                            |
-                            v
-                       APB SETUP
-                            |
-                            v
-                      APB ACCESS
-                            |
-                   +--------+--------+
-                   |                 |
-               PREADY=0          PREADY=1
-                   |                 |
-                   +-----> wait      |
-                                     v
-                              APB response
-                                     |
-                                     v
-                              AXI response
-                                     |
-                                     v
-                                  IDLE
-```
-
-The entire bridge can be remembered using four words:
-
-```text
-CAPTURE
-TRANSLATE
-WAIT
-RESPOND
-```
-
----
-
-# 50. Final Checklist
-
-Before declaring the project complete:
-
-```text
-[ ] RTL compiles
-[ ] Testbench compiles
-[ ] Reset verified
-[ ] AXI write verified
-[ ] AXI read verified
-[ ] AW/W independent timing verified
-[ ] APB SETUP verified
-[ ] APB ACCESS verified
-[ ] PREADY wait states verified
-[ ] PSLVERR verified
-[ ] B response verified
-[ ] R response verified
-[ ] Response backpressure verified
-[ ] WSTRB/PSTRB verified
-[ ] Corner cases verified
-[ ] Waveform inspected
-[ ] Final simulation result recorded
-[ ] README updated to match actual implementation
-[ ] Temporary files removed
-```
-
----
-
-## Project Philosophy
-
-This repository is intended to show **understanding rather than code volume**.
-
-The most important goal is not to make the project look large.
-
-The goal is to be able to open the RTL and explain:
-
-```text
-WHY is this register here?
-WHY is this state required?
-WHY does AXI need this handshake?
-WHY does APB need SETUP and ACCESS?
-WHAT happens when PREADY is low?
-WHAT happens when AW and W arrive separately?
-HOW is an APB error returned to AXI?
-HOW does the testbench prove the behavior?
-```
-
-If those questions can be answered from the RTL, testbench, and waveform, the project becomes a meaningful RTL design and verification exercise.
+For protocol requirements, refer to the official Arm specifications. For implementation behaviour, refer to the RTL and testbench in this repository. For the reported pass/fail result, refer to the simulation output from the commands above.
